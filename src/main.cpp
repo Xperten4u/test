@@ -1,11 +1,20 @@
-// Testbild für das ESP32-4848S040C (480x480, ST7701S, RGB-Interface)
-// Zeigt Farbbalken, einen Farbverlauf, einen Rahmen und Text.
+// LVGL-Demo mit GT911-Touch für das ESP32-4848S040C (480x480, ST7701S, RGB-Interface)
+// Zeigt einen Titel, einen Button mit Klickzähler, einen Schieberegler und die
+// zuletzt berührte Touch-Koordinate.
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+#include <lvgl.h>
+
+#include "gt911.h"
 
 // ---- Pins des Boards -------------------------------------------------------
-#define GFX_BL 38  // Hintergrundbeleuchtung
+#define GFX_BL 38      // Hintergrundbeleuchtung
+#define TOUCH_SDA 19   // GT911 I2C
+#define TOUCH_SCL 45
+
+static const uint16_t SCREEN_W = 480;
+static const uint16_t SCREEN_H = 480;
 
 // 3-Wire-SPI, nur zum Initialisieren des ST7701S
 Arduino_DataBus *bus = new Arduino_SWSPI(
@@ -22,77 +31,152 @@ Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
     1 /* vsync_polarity */, 10 /* vsync_front_porch */, 8 /* vsync_pulse_width */, 20 /* vsync_back_porch */);
 
 Arduino_RGB_Display *gfx = new Arduino_RGB_Display(
-    480 /* width */, 480 /* height */, rgbpanel, 0 /* rotation */, true /* auto_flush */,
+    SCREEN_W, SCREEN_H, rgbpanel, 0 /* rotation */, true /* auto_flush */,
     bus, GFX_NOT_DEFINED /* RST */,
     st7701_type9_init_operations, sizeof(st7701_type9_init_operations));
 
-// ---- Testbild --------------------------------------------------------------
-static void drawTestPattern() {
-  const int16_t w = gfx->width();
-  const int16_t h = gfx->height();
+GT911 touch;
 
-  // 8 Farbbalken in der oberen Hälfte
-  const uint16_t bars[] = {WHITE, YELLOW, CYAN, GREEN, MAGENTA, RED, BLUE, BLACK};
-  const int16_t barW = w / 8;
-  const int16_t barH = h / 2;
-  for (int i = 0; i < 8; i++) {
-    gfx->fillRect(i * barW, 0, barW, barH, bars[i]);
+// ---- LVGL-Anbindung --------------------------------------------------------
+static lv_disp_draw_buf_t drawBuf;
+static lv_disp_drv_t dispDrv;
+static lv_indev_drv_t indevDrv;
+
+static lv_obj_t *countLabel;
+static lv_obj_t *touchLabel;
+static uint32_t clickCount = 0;
+
+static void flushCb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *pixels) {
+  const uint32_t w = area->x2 - area->x1 + 1;
+  const uint32_t h = area->y2 - area->y1 + 1;
+  gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&pixels->full, w, h);
+  lv_disp_flush_ready(drv);
+}
+
+static void touchReadCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
+  uint16_t x, y;
+  if (touch.read(x, y)) {
+    // Auf Panelgröße begrenzen, falls der GT911 anders konfiguriert ist
+    if (x >= SCREEN_W) x = SCREEN_W - 1;
+    if (y >= SCREEN_H) y = SCREEN_H - 1;
+    data->point.x = x;
+    data->point.y = y;
+    data->state = LV_INDEV_STATE_PR;
+    lv_label_set_text_fmt(touchLabel, "Touch: x=%u  y=%u", x, y);
+  } else {
+    data->state = LV_INDEV_STATE_REL;
   }
+}
 
-  // Graustufen-Verlauf darunter
-  const int16_t gradY = barH;
-  const int16_t gradH = 60;
-  for (int16_t x = 0; x < w; x++) {
-    uint8_t v = (uint32_t)x * 255 / (w - 1);
-    gfx->drawFastVLine(x, gradY, gradH, gfx->color565(v, v, v));
+// ---- Demo-Oberfläche -------------------------------------------------------
+static void buttonEvent(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+    clickCount++;
+    lv_label_set_text_fmt(countLabel, "Geklickt: %lu", (unsigned long)clickCount);
+    Serial.printf("Button geklickt (%lu)\n", (unsigned long)clickCount);
   }
+}
 
-  // Unterer Bereich: dunkelblau mit Text
-  const int16_t textY = gradY + gradH;
-  gfx->fillRect(0, textY, w, h - textY, gfx->color565(0, 0, 64));
+static void sliderEvent(lv_event_t *e) {
+  lv_obj_t *slider = lv_event_get_target(e);
+  lv_obj_t *label = (lv_obj_t *)lv_event_get_user_data(e);
+  lv_label_set_text_fmt(label, "Regler: %d %%", (int)lv_slider_get_value(slider));
+}
 
-  // Rahmen am Bildschirmrand (zeigt, ob das Bild komplett sichtbar ist)
-  gfx->drawRect(0, 0, w, h, RED);
-  gfx->drawRect(1, 1, w - 2, h - 2, RED);
+static void buildUi() {
+  lv_obj_t *scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, lv_color_hex(0x102040), 0);
 
-  gfx->setTextColor(WHITE);
-  gfx->setTextSize(4);
-  gfx->setCursor(20, textY + 20);
-  gfx->println("Hallo Sascha!");
+  lv_obj_t *title = lv_label_create(scr);
+  lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(title, lv_color_white(), 0);
+  lv_label_set_text(title, "Hallo Sascha!");
+  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
 
-  gfx->setTextSize(2);
-  gfx->setCursor(20, textY + 70);
-  gfx->println("ESP32-4848S040C laeuft");
-  gfx->setCursor(20, textY + 95);
-  gfx->printf("480 x 480, ST7701S");
-  gfx->setCursor(20, textY + 120);
-  gfx->printf("PSRAM: %u KB frei", (unsigned)(ESP.getFreePsram() / 1024));
+  lv_obj_t *btn = lv_btn_create(scr);
+  lv_obj_set_size(btn, 240, 90);
+  lv_obj_align(btn, LV_ALIGN_CENTER, 0, -60);
+  lv_obj_add_event_cb(btn, buttonEvent, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *btnLabel = lv_label_create(btn);
+  lv_obj_set_style_text_font(btnLabel, &lv_font_montserrat_28, 0);
+  lv_label_set_text(btnLabel, "Klick mich");
+  lv_obj_center(btnLabel);
+
+  countLabel = lv_label_create(scr);
+  lv_obj_set_style_text_color(countLabel, lv_color_white(), 0);
+  lv_label_set_text(countLabel, "Geklickt: 0");
+  lv_obj_align_to(countLabel, btn, LV_ALIGN_OUT_BOTTOM_MID, 0, 20);
+
+  lv_obj_t *sliderLabel = lv_label_create(scr);
+  lv_obj_set_style_text_color(sliderLabel, lv_color_white(), 0);
+  lv_label_set_text(sliderLabel, "Regler: 50 %");
+  lv_obj_align(sliderLabel, LV_ALIGN_CENTER, 0, 90);
+
+  lv_obj_t *slider = lv_slider_create(scr);
+  lv_obj_set_width(slider, 360);
+  lv_slider_set_value(slider, 50, LV_ANIM_OFF);
+  lv_obj_align(slider, LV_ALIGN_CENTER, 0, 130);
+  lv_obj_add_event_cb(slider, sliderEvent, LV_EVENT_VALUE_CHANGED, sliderLabel);
+
+  touchLabel = lv_label_create(scr);
+  lv_obj_set_style_text_font(touchLabel, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_color(touchLabel, lv_color_hex(0xFFD000), 0);
+  lv_label_set_text(touchLabel, "Touch: -");
+  lv_obj_align(touchLabel, LV_ALIGN_BOTTOM_MID, 0, -20);
 }
 
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("ESP32-4848S040C Testbild startet");
+  Serial.println("ESP32-4848S040C LVGL-Demo startet");
 
   if (!gfx->begin()) {
     Serial.println("gfx->begin() fehlgeschlagen!");
   }
   gfx->fillScreen(BLACK);
-
   pinMode(GFX_BL, OUTPUT);
   digitalWrite(GFX_BL, HIGH);  // Hintergrundbeleuchtung an
 
-  drawTestPattern();
-  Serial.printf("Fertig. PSRAM gesamt: %u KB\n", (unsigned)(ESP.getPsramSize() / 1024));
+  if (touch.begin(TOUCH_SDA, TOUCH_SCL)) {
+    Serial.printf("GT911 gefunden auf 0x%02X, Produkt-ID \"%s\"\n", touch.address(), touch.productId());
+  } else {
+    Serial.println("GT911 nicht gefunden! (SDA 19 / SCL 45 prüfen)");
+  }
+
+  lv_init();
+
+  // Zeichenpuffer: 1/10 des Bildschirms, bevorzugt im internen RAM (schneller),
+  // sonst im PSRAM
+  const size_t bufPixels = SCREEN_W * SCREEN_H / 10;
+  lv_color_t *buf = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t),
+                                                    MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!buf) {
+    buf = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+  }
+  if (!buf) {
+    Serial.println("Kein Speicher für den LVGL-Puffer!");
+    while (true) delay(1000);
+  }
+  lv_disp_draw_buf_init(&drawBuf, buf, nullptr, bufPixels);
+
+  lv_disp_drv_init(&dispDrv);
+  dispDrv.hor_res = SCREEN_W;
+  dispDrv.ver_res = SCREEN_H;
+  dispDrv.flush_cb = flushCb;
+  dispDrv.draw_buf = &drawBuf;
+  lv_disp_drv_register(&dispDrv);
+
+  lv_indev_drv_init(&indevDrv);
+  indevDrv.type = LV_INDEV_TYPE_POINTER;
+  indevDrv.read_cb = touchReadCb;
+  lv_indev_drv_register(&indevDrv);
+
+  buildUi();
+  Serial.println("Oberfläche bereit");
 }
 
 void loop() {
-  // Kleiner Lebenszeichen-Zähler unten rechts
-  static uint32_t n = 0;
-  gfx->fillRect(380, 440, 90, 24, gfx->color565(0, 0, 64));
-  gfx->setTextSize(2);
-  gfx->setTextColor(YELLOW);
-  gfx->setCursor(380, 444);
-  gfx->printf("%lu", (unsigned long)n++);
-  delay(1000);
+  lv_timer_handler();
+  delay(5);
 }
